@@ -1,15 +1,16 @@
 import os
 import datetime
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
-import asyncpg
 from dotenv import load_dotenv
 
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-DATABASE_URL = os.getenv("DATABASE_URL")
+SITE_API_URL = os.getenv("SITE_API_URL", "").rstrip("/")
+BOT_API_SECRET = os.getenv("BOT_API_SECRET", "")
 
 class LogBot(commands.Bot):
     def __init__(self):
@@ -19,85 +20,86 @@ class LogBot(commands.Bot):
         intents.guilds = True
         intents.voice_states = True
         super().__init__(command_prefix="!", intents=intents)
-        self.db_pool: asyncpg.Pool | None = None
-        
+        self.http_session: aiohttp.ClientSession | None = None
         self.config_cache: dict[int, dict[str, int | None]] = {}
 
     async def setup_hook(self):
-        if DATABASE_URL:
-            self.db_pool = await asyncpg.create_pool(DATABASE_URL)
-            await self.init_db()
-            print("✅ Подключение к PostgreSQL установлено.")
+        self.http_session = aiohttp.ClientSession()
+        if SITE_API_URL and BOT_API_SECRET:
+            print(f"API configured: {SITE_API_URL}")
         else:
-            print("⚠️ DATABASE_URL не задан! Настройки будут работать только в памяти.")
-
+            print("SITE_API_URL or BOT_API_SECRET not set")
         await self.tree.sync()
 
-    async def init_db(self):
-        async with self.db_pool.acquire() as conn:
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS guild_log_configs (
-                    guild_id BIGINT PRIMARY KEY,
-                    all_logs BIGINT,
-                    user_logs BIGINT,
-                    voice_logs BIGINT,
-                    text_logs BIGINT,
-                    mod_logs BIGINT,
-                    manager_logs BIGINT,
-                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-                );
-            """)
+    async def close(self):
+        if self.http_session:
+            await self.http_session.close()
+        await super().close()
+
+    def _headers(self) -> dict[str, str]:
+        return {"X-Bot-Secret": BOT_API_SECRET}
 
     async def get_guild_config(self, guild_id: int) -> dict[str, int | None]:
-        """Берёт настройки сервера из кэша или из БД."""
         if guild_id in self.config_cache:
             return self.config_cache[guild_id]
 
-        if not self.db_pool:
-            return {}
+        default_cfg = {
+            "all_logs": None,
+            "user_logs": None,
+            "voice_logs": None,
+            "text_logs": None,
+            "mod_logs": None,
+            "manager_logs": None,
+        }
 
-        async with self.db_pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT all_logs, user_logs, voice_logs, text_logs, mod_logs, manager_logs "
-                "FROM guild_log_configs WHERE guild_id = $1",
-                guild_id
-            )
+        if not self.http_session or not SITE_API_URL or not BOT_API_SECRET:
+            return default_cfg
 
-        if row:
-            cfg = dict(row)
-        else:
-            cfg = {
-                "all_logs": None,
-                "user_logs": None,
-                "voice_logs": None,
-                "text_logs": None,
-                "mod_logs": None,
-                "manager_logs": None,
-            }
-        self.config_cache[guild_id] = cfg
-        return cfg
+        url = f"{SITE_API_URL}/api/bot/config/{guild_id}"
+        try:
+            async with self.http_session.get(url, headers=self._headers(), timeout=5) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    cfg = {k: (int(v) if v else None) for k, v in default_cfg.items()}
+                    for k in default_cfg:
+                        if data.get(k):
+                            cfg[k] = int(data[k])
+                    self.config_cache[guild_id] = cfg
+                    return cfg
+                else:
+                    print(f"API GET {url} status {resp.status}")
+        except Exception as e:
+            print(f"API GET error ({url}): {e}")
+
+        self.config_cache[guild_id] = default_cfg
+        return default_cfg
 
     async def update_guild_channel(self, guild_id: int, category: str, channel_id: int | None):
-        """Сохраняет канал для конкретной категории (для слэш-команды /set_log)."""
         allowed = {"all_logs", "user_logs", "voice_logs", "text_logs", "mod_logs", "manager_logs"}
         if category not in allowed:
             return
-
-        if self.db_pool:
-            async with self.db_pool.acquire() as conn:
-                await conn.execute(f"""
-                    INSERT INTO guild_log_configs (guild_id, {category}, updated_at)
-                    VALUES ($1, $2, NOW())
-                    ON CONFLICT (guild_id)
-                    DO UPDATE SET {category} = EXCLUDED.{category}, updated_at = NOW();
-                """, guild_id, channel_id)
 
         cfg = await self.get_guild_config(guild_id)
         cfg[category] = channel_id
         self.config_cache[guild_id] = cfg
 
+        if not self.http_session or not SITE_API_URL or not BOT_API_SECRET:
+            return
+
+        url = f"{SITE_API_URL}/api/bot/config/{guild_id}"
+        try:
+            async with self.http_session.post(
+                url,
+                headers=self._headers(),
+                json=cfg,
+                timeout=5
+            ) as resp:
+                if resp.status != 200:
+                    print(f"API POST {url} status {resp.status}")
+        except Exception as e:
+            print(f"API POST error ({url}): {e}")
+
     async def send_log(self, guild: discord.Guild, category: str, embed: discord.Embed):
-        """Отправляет embed в канал нужной категории и (если указан) в общий all_logs."""
         cfg = await self.get_guild_config(guild.id)
         targets = set()
 
@@ -118,8 +120,7 @@ class LogBot(commands.Bot):
 
 bot = LogBot()
 
-
-@bot.tree.command(name="set_log", description="Быстро привязать канал для категории логов (альтернатива сайту)")
+@bot.tree.command(name="set_log", description="Быстро привязать канал для категории логов")
 @app_commands.checks.has_permissions(administrator=True)
 @app_commands.describe(category="Категория логов", channel="Канал (оставь пустым, чтобы отключить)")
 @app_commands.choices(category=[
@@ -151,13 +152,12 @@ async def set_log(
             ephemeral=True
         )
 
-@bot.tree.command(name="reload_config", description="Сбросить кэш настроек этого сервера после изменений на сайте")
+@bot.tree.command(name="reload_config", description="Сбросить кэш настроек этого сервера")
 @app_commands.checks.has_permissions(administrator=True)
 async def reload_config(interaction: discord.Interaction):
     bot.config_cache.pop(interaction.guild_id, None)
     await bot.get_guild_config(interaction.guild_id)
-    await interaction.response.send_message("🔄 Настройки сервера обновлены из базы данных.", ephemeral=True)
-
+    await interaction.response.send_message("🔄 Настройки сервера обновлены.", ephemeral=True)
 
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
@@ -196,7 +196,6 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         )
         await bot.send_log(member.guild, "voice_logs", embed)
 
-
 @bot.event
 async def on_message_delete(message: discord.Message):
     if not message.guild or (message.author and message.author.bot):
@@ -233,7 +232,6 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
         timestamp=datetime.datetime.now(datetime.timezone.utc)
     )
     await bot.send_log(before.guild, "text_logs", embed)
-
 
 @bot.event
 async def on_member_join(member: discord.Member):
@@ -285,7 +283,6 @@ async def on_member_update(before: discord.Member, after: discord.Member):
     now = datetime.datetime.now(datetime.timezone.utc)
     guild = after.guild
 
-    
     if before.nick != after.nick:
         embed = discord.Embed(
             title="🏷️ Изменение никнейма",
@@ -299,7 +296,6 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         )
         await bot.send_log(guild, "user_logs", embed)
 
-    
     if before.roles != after.roles:
         added = [r.mention for r in after.roles if r not in before.roles]
         removed = [r.mention for r in before.roles if r not in after.roles]
@@ -317,7 +313,6 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         )
         await bot.send_log(guild, "mod_logs", embed)
 
-    
     if before.timed_out_until != after.timed_out_until:
         if after.timed_out_until:
             embed = discord.Embed(
@@ -337,8 +332,6 @@ async def on_member_update(before: discord.Member, after: discord.Member):
                 timestamp=now
             )
         await bot.send_log(guild, "mod_logs", embed)
-
-
 
 @bot.event
 async def on_member_ban(guild: discord.Guild, user: discord.User):
@@ -370,8 +363,6 @@ async def on_guild_role_update(before: discord.Role, after: discord.Role):
             timestamp=datetime.datetime.now(datetime.timezone.utc)
         )
         await bot.send_log(after.guild, "mod_logs", embed)
-
-
 
 @bot.event
 async def on_guild_channel_create(channel: discord.abc.GuildChannel):
@@ -485,9 +476,9 @@ async def on_guild_emojis_update(guild: discord.Guild, before: list[discord.Emoj
 
 @bot.event
 async def on_ready():
-    print(f"🤖 Бот {bot.user} (ID: {bot.user.id}) запущен и готов логировать!")
+    print(f"Bot {bot.user} ({bot.user.id}) ready")
 
 if __name__ == "__main__":
     if not TOKEN:
-        raise RuntimeError("Не задан DISCORD_TOKEN в переменных окружения!")
+        raise RuntimeError("DISCORD_TOKEN not set")
     bot.run(TOKEN)
