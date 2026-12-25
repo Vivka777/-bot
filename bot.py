@@ -11,11 +11,116 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 SITE_API_URL = os.getenv("SITE_API_URL", "").rstrip("/")
 BOT_API_SECRET = os.getenv("BOT_API_SECRET", "")
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 
 def is_guild_admin(interaction: discord.Interaction) -> bool:
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return False
     return interaction.user.guild_permissions.administrator
+
+def is_bot_owner(interaction: discord.Interaction) -> bool:
+    return OWNER_ID != 0 and interaction.user.id == OWNER_ID
+
+def parse_hex_color(hex_str: str) -> discord.Color:
+    try:
+        clean = hex_str.strip().lstrip("#")
+        return discord.Color(int(clean, 16))
+    except Exception:
+        return discord.Color.red()
+
+class ShowcaseModal(discord.ui.Modal):
+    def __init__(self, showcase_cfg: dict, category_name: str, showcase_label: str):
+        super().__init__(title=f"{showcase_label}: {category_name}"[:45])
+        self.showcase_cfg = showcase_cfg
+        self.category_name = category_name
+        self.showcase_label = showcase_label
+
+        self.subject = discord.ui.TextInput(
+            label="Краткая тема / Ник / ID",
+            placeholder="Например: Игрок [Name] / Никнейм / SteamID",
+            max_length=120,
+            required=True,
+        )
+        self.details = discord.ui.TextInput(
+            label="Подробное описание",
+            style=discord.TextStyle.paragraph,
+            placeholder="Опишите ситуацию, доказательства, ссылки или ваши ответы на заявку...",
+            max_length=1500,
+            required=True,
+        )
+        self.add_item(self.subject)
+        self.add_item(self.details)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        log_channel_id = self.showcase_cfg.get("log_channel_id")
+        ping_role_id = self.showcase_cfg.get("ping_role_id")
+
+        if not log_channel_id or not interaction.guild:
+            await interaction.response.send_message(
+                "⚠️ Канал для приёма обращений не настроен на сайте.",
+                ephemeral=True
+            )
+            return
+
+        channel = interaction.guild.get_channel(int(log_channel_id))
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "⚠️ Не удалось найти канал для приёма обращений.",
+                ephemeral=True
+            )
+            return
+
+        embed = discord.Embed(
+            title=f"📨 Новое обращение: {self.showcase_label}",
+            color=parse_hex_color(self.showcase_cfg.get("color", "#e61939")),
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.add_field(name="Отправитель", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=False)
+        embed.add_field(name="Категория", value=self.category_name, inline=True)
+        embed.add_field(name="Тема / ID", value=self.subject.value, inline=True)
+        embed.add_field(name="Описание", value=self.details.value, inline=False)
+        embed.set_footer(text=self.showcase_cfg.get("footer") or self.showcase_label)
+
+        content = f"<@&{ping_role_id}>" if ping_role_id else None
+        try:
+            await channel.send(content=content, embed=embed)
+            await interaction.response.send_message(
+                "✅ Ваше обращение успешно отправлено! Ожидайте ответа администрации.",
+                ephemeral=True
+            )
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "⛔ У бота нет прав писать в канал для приёма обращений.",
+                ephemeral=True
+            )
+
+class ShowcaseSelect(discord.ui.Select):
+    def __init__(self, showcase_type: str, showcase_cfg: dict, showcase_label: str):
+        options_list = showcase_cfg.get("options") or ["Обращение"]
+        select_options = [
+            discord.SelectOption(label=opt[:100], value=opt[:100])
+            for opt in options_list[:25]
+        ]
+        placeholder = (showcase_cfg.get("placeholder") or "Выберите категорию...")[:100]
+        super().__init__(
+            placeholder=placeholder,
+            min_values=1,
+            max_values=1,
+            options=select_options,
+            custom_id=f"han_showcase:{showcase_type}",
+        )
+        self.showcase_cfg = showcase_cfg
+        self.showcase_label = showcase_label
+
+    async def callback(self, interaction: discord.Interaction):
+        chosen = self.values[0]
+        modal = ShowcaseModal(self.showcase_cfg, chosen, self.showcase_label)
+        await interaction.response.send_modal(modal)
+
+class ShowcaseView(discord.ui.View):
+    def __init__(self, showcase_type: str, showcase_cfg: dict, showcase_label: str):
+        super().__init__(timeout=None)
+        self.add_item(ShowcaseSelect(showcase_type, showcase_cfg, showcase_label))
 
 class LogBot(commands.Bot):
     def __init__(self):
@@ -104,6 +209,33 @@ class LogBot(commands.Bot):
         except Exception as e:
             print(f"API POST error ({url}): {e}")
 
+    async def has_showcase_access(self, user_id: int) -> bool:
+        if user_id == OWNER_ID and OWNER_ID != 0:
+            return True
+        if not self.http_session or not SITE_API_URL or not BOT_API_SECRET:
+            return False
+        url = f"{SITE_API_URL}/api/bot/access"
+        try:
+            async with self.http_session.get(url, headers=self._headers(), timeout=5) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return str(user_id) in [str(u) for u in data.get("users", [])]
+        except Exception as e:
+            print(f"API access check error: {e}")
+        return False
+
+    async def get_guild_showcases(self, guild_id: int) -> dict | None:
+        if not self.http_session or not SITE_API_URL or not BOT_API_SECRET:
+            return None
+        url = f"{SITE_API_URL}/api/bot/showcases/{guild_id}"
+        try:
+            async with self.http_session.get(url, headers=self._headers(), timeout=5) as resp:
+                if resp.status == 200:
+                    return await resp.json()
+        except Exception as e:
+            print(f"API showcases GET error: {e}")
+        return None
+
     async def get_audit_actor(
         self,
         guild: discord.Guild,
@@ -153,13 +285,138 @@ bot = LogBot()
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, (app_commands.MissingPermissions, app_commands.CheckFailure)):
-        msg = "⛔ Эта команда доступна только администраторам этого сервера."
+        msg = "⛔ У вас нет прав для использования этой команды."
         if interaction.response.is_done():
             await interaction.followup.send(msg, ephemeral=True)
         else:
             await interaction.response.send_message(msg, ephemeral=True)
         return
     raise error
+
+# ---------- КОМАНДЫ ВЛАДЕЛЬЦА (БЕЛЫЙ СПИСОК) ----------
+
+@bot.tree.command(name="add_contact", description="[Owner] Выдать пользователю доступ к витринам")
+@app_commands.describe(user_id="Discord ID пользователя")
+async def add_contact(interaction: discord.Interaction, user_id: str):
+    if not is_bot_owner(interaction):
+        await interaction.response.send_message("⛔ Эта команда доступна только владельцу бота.", ephemeral=True)
+        return
+    uid = user_id.strip()
+    if not uid.isdigit():
+        await interaction.response.send_message("⚠️ Укажите корректный числовой Discord ID.", ephemeral=True)
+        return
+
+    url = f"{SITE_API_URL}/api/bot/access/add"
+    try:
+        async with bot.http_session.post(url, headers=bot._headers(), json={"user_id": uid}, timeout=5) as resp:
+            if resp.status == 200:
+                await interaction.response.send_message(
+                    f"✅ Пользователь `{uid}` добавлен в белый список. Теперь он может настраивать витрины на сайте и запускать их команды.",
+                    ephemeral=True
+                )
+            else:
+                await interaction.response.send_message(f"⚠️ Ошибка API: статус {resp.status}", ephemeral=True)
+    except Exception as e:
+        await interaction.response.send_message(f"⚠️ Ошибка соединения с сайтом: `{e}`", ephemeral=True)
+
+@bot.tree.command(name="remove_contact", description="[Owner] Забрать у пользователя доступ к витринам")
+@app_commands.describe(user_id="Discord ID пользователя")
+async def remove_contact(interaction: discord.Interaction, user_id: str):
+    if not is_bot_owner(interaction):
+        await interaction.response.send_message("⛔ Эта команда доступна только владельцу бота.", ephemeral=True)
+        return
+    uid = user_id.strip()
+    url = f"{SITE_API_URL}/api/bot/access/remove"
+    try:
+        async with bot.http_session.post(url, headers=bot._headers(), json={"user_id": uid}, timeout=5) as resp:
+            if resp.status == 200:
+                await interaction.response.send_message(f"🗑️ Доступ для `{uid}` удалён.", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"⚠️ Ошибка API: статус {resp.status}", ephemeral=True)
+    except Exception as e:
+        await interaction.response.send_message(f"⚠️ Ошибка соединения с сайтом: `{e}`", ephemeral=True)
+
+@bot.tree.command(name="list_contacts", description="[Owner] Показать список пользователей с доступом к витринам")
+async def list_contacts(interaction: discord.Interaction):
+    if not is_bot_owner(interaction):
+        await interaction.response.send_message("⛔ Эта команда доступна только владельцу бота.", ephemeral=True)
+        return
+    url = f"{SITE_API_URL}/api/bot/access"
+    try:
+        async with bot.http_session.get(url, headers=bot._headers(), timeout=5) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                users = data.get("users", [])
+                if not users:
+                    await interaction.response.send_message("Список доступа пуст.", ephemeral=True)
+                else:
+                    lines = "\n".join(f"• `{u}` (<@{u}>)" for u in users)
+                    await interaction.response.send_message(f"**Пользователи с доступом к витринам:**\n{lines}", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"⚠️ Ошибка API: статус {resp.status}", ephemeral=True)
+    except Exception as e:
+        await interaction.response.send_message(f"⚠️ Ошибка соединения с сайтом: `{e}`", ephemeral=True)
+
+# ---------- КОМАНДЫ ОТПРАВКИ ВИТРИН ----------
+
+async def _send_showcase_command(interaction: discord.Interaction, showcase_type: str, label: str):
+    if not await bot.has_showcase_access(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ Модуль витрин недоступен для вашего аккаунта. Для получения доступа обратитесь к владельцу бота.",
+            ephemeral=True
+        )
+        return
+
+    showcases = await bot.get_guild_showcases(interaction.guild_id)
+    if not showcases or showcase_type not in showcases:
+        await interaction.response.send_message(
+            "⚠️ Не удалось загрузить настройки витрины с сайта.",
+            ephemeral=True
+        )
+        return
+
+    cfg = showcases[showcase_type]
+    if not cfg.get("enabled", True):
+        await interaction.response.send_message(
+            f"🔕 Витрина **{label}** отключена в настройках на сайте.",
+            ephemeral=True
+        )
+        return
+
+    embed = discord.Embed(
+        title=cfg.get("title") or label,
+        description=cfg.get("description") or "",
+        color=parse_hex_color(cfg.get("color", "#e61939")),
+    )
+    if cfg.get("footer"):
+        embed.set_footer(text=cfg["footer"])
+
+    view = ShowcaseView(showcase_type, cfg, label)
+    await interaction.channel.send(embed=embed, view=view)
+    await interaction.response.send_message(f"✅ Витрина **{label}** отправлена в этот канал.", ephemeral=True)
+
+@bot.tree.command(name="setup_appeals", description="Отправить витрину жалоб и апелляций в текущий канал")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.check(is_guild_admin)
+async def setup_appeals(interaction: discord.Interaction):
+    await _send_showcase_command(interaction, "appeals", "Жалобы и апелляции")
+
+@bot.tree.command(name="setup_apply", description="Отправить витрину приёма заявок в состав в текущий канал")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.check(is_guild_admin)
+async def setup_apply(interaction: discord.Interaction):
+    await _send_showcase_command(interaction, "apply", "Заявки в состав")
+
+@bot.tree.command(name="setup_support", description="Отправить витрину техподдержки / вызова сотрудника в текущий канал")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.check(is_guild_admin)
+async def setup_support(interaction: discord.Interaction):
+    await _send_showcase_command(interaction, "support", "Техподдержка")
+
+# ---------- КОМАНДЫ ЛОГИРОВАНИЯ ----------
 
 @bot.tree.command(name="set_log", description="Быстро привязать канал для категории логов")
 @app_commands.guild_only()
@@ -217,6 +474,8 @@ async def reload_config(interaction: discord.Interaction):
     bot.config_cache.pop(interaction.guild_id, None)
     await bot.get_guild_config(interaction.guild_id)
     await interaction.response.send_message("🔄 Настройки сервера обновлены.", ephemeral=True)
+
+# ---------- СОБЫТИЯ ЛОГИРОВАНИЯ ----------
 
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
