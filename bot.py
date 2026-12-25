@@ -28,9 +28,129 @@ def parse_hex_color(hex_str: str) -> discord.Color:
     except Exception:
         return discord.Color.red()
 
+def update_embed_status(embed: discord.Embed, status_text: str, new_color: discord.Color) -> discord.Embed:
+    """Обновляет или добавляет поле Статус в эмбеде обращения."""
+    new_embed = embed.copy()
+    new_embed.color = new_color
+    status_idx = None
+    for idx, field in enumerate(new_embed.fields):
+        if field.name == "Статус":
+            status_idx = idx
+            break
+    if status_idx is not None:
+        new_embed.set_field_at(status_idx, name="Статус", value=status_text, inline=False)
+    else:
+        new_embed.add_field(name="Статус", value=status_text, inline=False)
+    return new_embed
+
+class RequestActionView(discord.ui.View):
+    """Кнопки под заявками, жалобами, апелляциями и техподдержкой."""
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    def _can_manage(self, interaction: discord.Interaction) -> bool:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return False
+        perms = interaction.user.guild_permissions
+        return perms.administrator or perms.manage_guild or perms.manage_messages
+
+    @discord.ui.button(
+        label="На рассмотрении",
+        style=discord.ButtonStyle.secondary,
+        emoji="⏳",
+        custom_id="han_req:review",
+    )
+    async def btn_review(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self._can_manage(interaction):
+            await interaction.response.send_message("⛔ У вас нет прав для обработки обращений.", ephemeral=True)
+            return
+        if not interaction.message or not interaction.message.embeds:
+            return
+        embed = update_embed_status(
+            interaction.message.embeds[0],
+            f"⏳ На рассмотрении • {interaction.user.mention}",
+            discord.Color.gold()
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(
+        label="Принять",
+        style=discord.ButtonStyle.success,
+        emoji="✅",
+        custom_id="han_req:accept",
+    )
+    async def btn_accept(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self._can_manage(interaction):
+            await interaction.response.send_message("⛔ У вас нет прав для обработки обращений.", ephemeral=True)
+            return
+        if not interaction.message or not interaction.message.embeds:
+            return
+        embed = update_embed_status(
+            interaction.message.embeds[0],
+            f"✅ Принято • {interaction.user.mention}",
+            discord.Color.green()
+        )
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(
+        label="Отклонить",
+        style=discord.ButtonStyle.danger,
+        emoji="❌",
+        custom_id="han_req:reject",
+    )
+    async def btn_reject(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self._can_manage(interaction):
+            await interaction.response.send_message("⛔ У вас нет прав для обработки обращений.", ephemeral=True)
+            return
+        if not interaction.message or not interaction.message.embeds:
+            return
+        embed = update_embed_status(
+            interaction.message.embeds[0],
+            f"❌ Отклонено • {interaction.user.mention}",
+            discord.Color.red()
+        )
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(embed=embed, view=self)
+
+class CallActionView(discord.ui.View):
+    """Кнопка под вызовом сотрудника / администратора."""
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    def _can_manage(self, interaction: discord.Interaction) -> bool:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return False
+        perms = interaction.user.guild_permissions
+        return perms.administrator or perms.manage_guild or perms.manage_messages
+
+    @discord.ui.button(
+        label="Принять вызов",
+        style=discord.ButtonStyle.success,
+        emoji="🚨",
+        custom_id="han_call:accept",
+    )
+    async def btn_accept_call(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self._can_manage(interaction):
+            await interaction.response.send_message("⛔ У вас нет прав принимать вызовы.", ephemeral=True)
+            return
+        if not interaction.message or not interaction.message.embeds:
+            return
+        embed = update_embed_status(
+            interaction.message.embeds[0],
+            f"✅ Вызов принят • {interaction.user.mention}",
+            discord.Color.green()
+        )
+        button.disabled = True
+        button.label = "Вызов принят"
+        await interaction.response.edit_message(embed=embed, view=self)
+
 class ShowcaseModal(discord.ui.Modal):
-    def __init__(self, showcase_cfg: dict, category_name: str, showcase_label: str):
+    def __init__(self, showcase_type: str, showcase_cfg: dict, category_name: str, showcase_label: str):
         super().__init__(title=f"{showcase_label}: {category_name}"[:45])
+        self.showcase_type = showcase_type
         self.showcase_cfg = showcase_cfg
         self.category_name = category_name
         self.showcase_label = showcase_label
@@ -43,7 +163,6 @@ class ShowcaseModal(discord.ui.Modal):
                 {"label": "Подробное описание", "placeholder": "Опишите детали...", "style": "paragraph", "required": True},
             ]
 
-        # Discord Modal поддерживает максимум 5 полей
         for f in fields[:5]:
             label = str(f.get("label", "Вопрос")).strip()[:45]
             if not label:
@@ -94,11 +213,13 @@ class ShowcaseModal(discord.ui.Modal):
             val = ti.value.strip() if ti.value else "— не указано —"
             embed.add_field(name=label, value=val[:1024], inline=False)
 
+        embed.add_field(name="Статус", value="🆕 Новое обращение (ожидает обработки)", inline=False)
         embed.set_footer(text=self.showcase_cfg.get("footer") or self.showcase_label)
 
+        action_view = CallActionView() if self.showcase_type == "call_admin" else RequestActionView()
         content = f"<@&{ping_role_id}>" if ping_role_id else None
         try:
-            await channel.send(content=content, embed=embed)
+            await channel.send(content=content, embed=embed, view=action_view)
             await interaction.response.send_message(
                 "✅ Ваше обращение успешно отправлено! Ожидайте ответа администрации.",
                 ephemeral=True
@@ -124,12 +245,13 @@ class ShowcaseSelect(discord.ui.Select):
             options=select_options,
             custom_id=f"han_showcase:{showcase_type}",
         )
+        self.showcase_type = showcase_type
         self.showcase_cfg = showcase_cfg
         self.showcase_label = showcase_label
 
     async def callback(self, interaction: discord.Interaction):
         chosen = self.values[0]
-        modal = ShowcaseModal(self.showcase_cfg, chosen, self.showcase_label)
+        modal = ShowcaseModal(self.showcase_type, self.showcase_cfg, chosen, self.showcase_label)
         await interaction.response.send_modal(modal)
 
 class ShowcaseView(discord.ui.View):
@@ -150,6 +272,9 @@ class LogBot(commands.Bot):
 
     async def setup_hook(self):
         self.http_session = aiohttp.ClientSession()
+        # Регистрируем persistent View, чтобы кнопки работали даже после перезагрузки бота
+        self.add_view(RequestActionView())
+        self.add_view(CallActionView())
         if SITE_API_URL and BOT_API_SECRET:
             print(f"API configured: {SITE_API_URL}")
         else:
