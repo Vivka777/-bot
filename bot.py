@@ -12,6 +12,11 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 SITE_API_URL = os.getenv("SITE_API_URL", "").rstrip("/")
 BOT_API_SECRET = os.getenv("BOT_API_SECRET", "")
 
+def is_guild_admin(interaction: discord.Interaction) -> bool:
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return False
+    return interaction.user.guild_permissions.administrator
+
 class LogBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -99,6 +104,31 @@ class LogBot(commands.Bot):
         except Exception as e:
             print(f"API POST error ({url}): {e}")
 
+    async def get_audit_actor(
+        self,
+        guild: discord.Guild,
+        action: discord.AuditLogAction,
+        target_id: int | None = None,
+        window_seconds: float = 10.0,
+        extra_check=None,
+    ) -> tuple[discord.abc.User | None, str | None]:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        try:
+            async for entry in guild.audit_logs(limit=6, action=action):
+                if (now - entry.created_at).total_seconds() > window_seconds:
+                    continue
+                if target_id is not None and entry.target is not None:
+                    if getattr(entry.target, "id", None) != target_id:
+                        continue
+                if extra_check is not None and not extra_check(entry):
+                    continue
+                return entry.user, entry.reason
+        except discord.Forbidden:
+            return None, None
+        except Exception:
+            return None, None
+        return None, None
+
     async def send_log(self, guild: discord.Guild, category: str, embed: discord.Embed):
         cfg = await self.get_guild_config(guild.id)
         targets = set()
@@ -120,8 +150,21 @@ class LogBot(commands.Bot):
 
 bot = LogBot()
 
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, (app_commands.MissingPermissions, app_commands.CheckFailure)):
+        msg = "⛔ Эта команда доступна только администраторам этого сервера."
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+        return
+    raise error
+
 @bot.tree.command(name="set_log", description="Быстро привязать канал для категории логов")
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.check(is_guild_admin)
 @app_commands.describe(category="Категория логов", channel="Канал (оставь пустым, чтобы отключить)")
 @app_commands.choices(category=[
     app_commands.Choice(name="Все логи (общий канал)", value="all_logs"),
@@ -136,6 +179,13 @@ async def set_log(
     category: app_commands.Choice[str],
     channel: discord.TextChannel | None = None
 ):
+    if not is_guild_admin(interaction):
+        await interaction.response.send_message(
+            "⛔ Эта команда доступна только администраторам этого сервера.",
+            ephemeral=True
+        )
+        return
+
     await bot.update_guild_channel(
         interaction.guild_id,
         category.value,
@@ -153,8 +203,17 @@ async def set_log(
         )
 
 @bot.tree.command(name="reload_config", description="Сбросить кэш настроек этого сервера")
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.check(is_guild_admin)
 async def reload_config(interaction: discord.Interaction):
+    if not is_guild_admin(interaction):
+        await interaction.response.send_message(
+            "⛔ Эта команда доступна только администраторам этого сервера.",
+            ephemeral=True
+        )
+        return
+
     bot.config_cache.pop(interaction.guild_id, None)
     await bot.get_guild_config(interaction.guild_id)
     await interaction.response.send_message("🔄 Настройки сервера обновлены.", ephemeral=True)
@@ -175,21 +234,35 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         await bot.send_log(member.guild, "voice_logs", embed)
 
     elif before.channel is not None and after.channel is None:
+        actor, _ = await bot.get_audit_actor(
+            member.guild,
+            discord.AuditLogAction.member_disconnect,
+            target_id=None,
+            window_seconds=6.0
+        )
+        actor_line = f"\n**Отключил:** {actor.mention} (`{actor.id}`)" if actor else ""
         embed = discord.Embed(
             title="🔇 Выход из голосового канала",
-            description=f"Пользователь {member.mention} вышел из {before.channel.mention}",
+            description=f"Пользователь {member.mention} вышел из {before.channel.mention}{actor_line}",
             color=discord.Color.red(),
             timestamp=now
         )
         await bot.send_log(member.guild, "voice_logs", embed)
 
     elif before.channel != after.channel:
+        actor, _ = await bot.get_audit_actor(
+            member.guild,
+            discord.AuditLogAction.member_move,
+            target_id=None,
+            window_seconds=6.0
+        )
+        actor_line = f"\n**Переместил:** {actor.mention} (`{actor.id}`)" if actor else ""
         embed = discord.Embed(
             title="🔀 Перемещение между каналами",
             description=(
                 f"Пользователь {member.mention}\n"
                 f"**Из:** {before.channel.mention}\n"
-                f"**В:** {after.channel.mention}"
+                f"**В:** {after.channel.mention}{actor_line}"
             ),
             color=discord.Color.blue(),
             timestamp=now
@@ -201,12 +274,25 @@ async def on_message_delete(message: discord.Message):
     if not message.guild or (message.author and message.author.bot):
         return
 
+    actor_text = "Сам автор (или нет прав на журнал аудита)"
+    if message.author:
+        actor, _ = await bot.get_audit_actor(
+            message.guild,
+            discord.AuditLogAction.message_delete,
+            target_id=message.author.id,
+            window_seconds=10.0,
+            extra_check=lambda e: getattr(e.extra, "channel", None) is None or e.extra.channel.id == message.channel.id
+        )
+        if actor:
+            actor_text = f"{actor.mention} (`{actor.id}`)"
+
     content = message.content or "*[Пусто / вложение]*"
     author_text = f"{message.author.mention} (`{message.author.id}`)" if message.author else "Неизвестно"
     embed = discord.Embed(
         title="🗑️ Удаление сообщения",
         description=(
             f"**Автор:** {author_text}\n"
+            f"**Кто удалил:** {actor_text}\n"
             f"**Канал:** {message.channel.mention}\n"
             f"**Содержимое:**\n{content[:1000]}"
         ),
@@ -223,7 +309,7 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
     embed = discord.Embed(
         title="✏️ Изменение сообщения",
         description=(
-            f"**Автор:** {before.author.mention}\n"
+            f"**Автор:** {before.author.mention} (`{before.author.id}`)\n"
             f"**Канал:** {before.channel.mention} ([Перейти]({after.jump_url}))\n\n"
             f"**Было:**\n{before.content[:500] or '*[Пусто]*'}\n\n"
             f"**Стало:**\n{after.content[:500] or '*[Пусто]*'}"
@@ -251,23 +337,24 @@ async def on_member_join(member: discord.Member):
 async def on_member_remove(member: discord.Member):
     now = datetime.datetime.now(datetime.timezone.utc)
 
-    try:
-        async for entry in member.guild.audit_logs(limit=1, action=discord.AuditLogAction.kick):
-            if entry.target and entry.target.id == member.id:
-                if (now - entry.created_at).total_seconds() < 5:
-                    kick_embed = discord.Embed(
-                        title="👢 Кик участника",
-                        description=(
-                            f"**Пользователь:** {member.mention} (`{member.name}` | `{member.id}`)\n"
-                            f"**Модератор:** {entry.user.mention}\n"
-                            f"**Причина:** {entry.reason or 'Не указана'}"
-                        ),
-                        color=discord.Color.dark_orange(),
-                        timestamp=now
-                    )
-                    await bot.send_log(member.guild, "mod_logs", kick_embed)
-    except discord.Forbidden:
-        pass
+    actor, reason = await bot.get_audit_actor(
+        member.guild,
+        discord.AuditLogAction.kick,
+        target_id=member.id,
+        window_seconds=8.0
+    )
+    if actor:
+        kick_embed = discord.Embed(
+            title="👢 Кик участника",
+            description=(
+                f"**Пользователь:** {member.mention} (`{member.name}` | `{member.id}`)\n"
+                f"**Кто кикнул:** {actor.mention} (`{actor.id}`)\n"
+                f"**Причина:** {reason or 'Не указана'}"
+            ),
+            color=discord.Color.dark_orange(),
+            timestamp=now
+        )
+        await bot.send_log(member.guild, "mod_logs", kick_embed)
 
     embed = discord.Embed(
         title="📤 Участник покинул сервер",
@@ -284,12 +371,19 @@ async def on_member_update(before: discord.Member, after: discord.Member):
     guild = after.guild
 
     if before.nick != after.nick:
+        actor, _ = await bot.get_audit_actor(
+            guild,
+            discord.AuditLogAction.member_update,
+            target_id=after.id,
+            window_seconds=8.0
+        )
+        actor_line = f"\n**Кто изменил:** {actor.mention} (`{actor.id}`)" if actor else ""
         embed = discord.Embed(
             title="🏷️ Изменение никнейма",
             description=(
-                f"**Пользователь:** {after.mention}\n"
+                f"**Пользователь:** {after.mention} (`{after.id}`)\n"
                 f"**Было:** `{before.nick or before.name}`\n"
-                f"**Стало:** `{after.nick or after.name}`"
+                f"**Стало:** `{after.nick or after.name}`{actor_line}"
             ),
             color=discord.Color.blue(),
             timestamp=now
@@ -305,21 +399,38 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         if removed:
             changes.append(f"**Сняты роли:** {', '.join(removed)}")
 
+        actor, _ = await bot.get_audit_actor(
+            guild,
+            discord.AuditLogAction.member_role_update,
+            target_id=after.id,
+            window_seconds=8.0
+        )
+        actor_line = f"\n**Кто изменил:** {actor.mention} (`{actor.id}`)" if actor else ""
+
         embed = discord.Embed(
             title="🛡️ Изменение ролей участника",
-            description=f"**Пользователь:** {after.mention}\n" + "\n".join(changes),
+            description=f"**Пользователь:** {after.mention} (`{after.id}`)\n" + "\n".join(changes) + actor_line,
             color=discord.Color.blurple(),
             timestamp=now
         )
         await bot.send_log(guild, "mod_logs", embed)
 
     if before.timed_out_until != after.timed_out_until:
+        actor, reason = await bot.get_audit_actor(
+            guild,
+            discord.AuditLogAction.member_update,
+            target_id=after.id,
+            window_seconds=8.0
+        )
+        actor_line = f"\n**Кто выдал/снял:** {actor.mention} (`{actor.id}`)" if actor else ""
+        reason_line = f"\n**Причина:** {reason}" if reason else ""
+
         if after.timed_out_until:
             embed = discord.Embed(
                 title="⏳ Выдан тайм-аут участнику",
                 description=(
-                    f"**Пользователь:** {after.mention}\n"
-                    f"**Истекает:** {discord.utils.format_dt(after.timed_out_until, style='R')}"
+                    f"**Пользователь:** {after.mention} (`{after.id}`)\n"
+                    f"**Истекает:** {discord.utils.format_dt(after.timed_out_until, style='R')}{actor_line}{reason_line}"
                 ),
                 color=discord.Color.dark_orange(),
                 timestamp=now
@@ -327,7 +438,7 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         else:
             embed = discord.Embed(
                 title="🔊 Тайм-аут снят",
-                description=f"**Пользователь:** {after.mention}",
+                description=f"**Пользователь:** {after.mention} (`{after.id}`){actor_line}",
                 color=discord.Color.green(),
                 timestamp=now
             )
@@ -335,9 +446,17 @@ async def on_member_update(before: discord.Member, after: discord.Member):
 
 @bot.event
 async def on_member_ban(guild: discord.Guild, user: discord.User):
+    actor, reason = await bot.get_audit_actor(
+        guild,
+        discord.AuditLogAction.ban,
+        target_id=user.id,
+        window_seconds=10.0
+    )
+    actor_line = f"\n**Кто забанил:** {actor.mention} (`{actor.id}`)" if actor else ""
+    reason_line = f"\n**Причина:** {reason}" if reason else ""
     embed = discord.Embed(
         title="🔨 Блокировка участника (Бан)",
-        description=f"**Пользователь:** {user.mention} (`{user.name}` | `{user.id}`)",
+        description=f"**Пользователь:** {user.mention} (`{user.name}` | `{user.id}`){actor_line}{reason_line}",
         color=discord.Color.dark_red(),
         timestamp=datetime.datetime.now(datetime.timezone.utc)
     )
@@ -345,9 +464,17 @@ async def on_member_ban(guild: discord.Guild, user: discord.User):
 
 @bot.event
 async def on_member_unban(guild: discord.Guild, user: discord.User):
+    actor, reason = await bot.get_audit_actor(
+        guild,
+        discord.AuditLogAction.unban,
+        target_id=user.id,
+        window_seconds=10.0
+    )
+    actor_line = f"\n**Кто разбанил:** {actor.mention} (`{actor.id}`)" if actor else ""
+    reason_line = f"\n**Причина:** {reason}" if reason else ""
     embed = discord.Embed(
         title="🔓 Разблокировка участника (Разбан)",
-        description=f"**Пользователь:** {user.mention} (`{user.name}` | `{user.id}`)",
+        description=f"**Пользователь:** {user.mention} (`{user.name}` | `{user.id}`){actor_line}{reason_line}",
         color=discord.Color.green(),
         timestamp=datetime.datetime.now(datetime.timezone.utc)
     )
@@ -356,9 +483,16 @@ async def on_member_unban(guild: discord.Guild, user: discord.User):
 @bot.event
 async def on_guild_role_update(before: discord.Role, after: discord.Role):
     if before.name != after.name or before.permissions != after.permissions:
+        actor, _ = await bot.get_audit_actor(
+            after.guild,
+            discord.AuditLogAction.role_update,
+            target_id=after.id,
+            window_seconds=10.0
+        )
+        actor_line = f"\n**Кто изменил:** {actor.mention} (`{actor.id}`)" if actor else ""
         embed = discord.Embed(
             title="🛠️ Изменены настройки или права роли",
-            description=f"**Роль:** {after.mention} (`{after.name}`)",
+            description=f"**Роль:** {after.mention} (`{after.name}`){actor_line}",
             color=discord.Color.gold(),
             timestamp=datetime.datetime.now(datetime.timezone.utc)
         )
@@ -366,9 +500,16 @@ async def on_guild_role_update(before: discord.Role, after: discord.Role):
 
 @bot.event
 async def on_guild_channel_create(channel: discord.abc.GuildChannel):
+    actor, _ = await bot.get_audit_actor(
+        channel.guild,
+        discord.AuditLogAction.channel_create,
+        target_id=channel.id,
+        window_seconds=10.0
+    )
+    actor_line = f"\n**Кто создал:** {actor.mention} (`{actor.id}`)" if actor else ""
     embed = discord.Embed(
         title="📁 Создан канал",
-        description=f"**Канал:** {channel.mention} (`{channel.name}` | ID: `{channel.id}`)",
+        description=f"**Канал:** {channel.mention} (`{channel.name}` | ID: `{channel.id}`){actor_line}",
         color=discord.Color.green(),
         timestamp=datetime.datetime.now(datetime.timezone.utc)
     )
@@ -376,9 +517,16 @@ async def on_guild_channel_create(channel: discord.abc.GuildChannel):
 
 @bot.event
 async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
+    actor, _ = await bot.get_audit_actor(
+        channel.guild,
+        discord.AuditLogAction.channel_delete,
+        target_id=channel.id,
+        window_seconds=10.0
+    )
+    actor_line = f"\n**Кто удалил:** {actor.mention} (`{actor.id}`)" if actor else ""
     embed = discord.Embed(
         title="🗑️ Удалён канал",
-        description=f"**Название:** `{channel.name}` (ID: `{channel.id}`)",
+        description=f"**Название:** `{channel.name}` (ID: `{channel.id}`){actor_line}",
         color=discord.Color.red(),
         timestamp=datetime.datetime.now(datetime.timezone.utc)
     )
@@ -387,9 +535,16 @@ async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
 @bot.event
 async def on_guild_channel_update(before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
     if before.name != after.name:
+        actor, _ = await bot.get_audit_actor(
+            after.guild,
+            discord.AuditLogAction.channel_update,
+            target_id=after.id,
+            window_seconds=10.0
+        )
+        actor_line = f"\n**Кто изменил:** {actor.mention} (`{actor.id}`)" if actor else ""
         embed = discord.Embed(
             title="⚙️ Изменён канал",
-            description=f"**Канал:** {after.mention}\n**Старое имя:** `{before.name}`\n**Новое имя:** `{after.name}`",
+            description=f"**Канал:** {after.mention}\n**Старое имя:** `{before.name}`\n**Новое имя:** `{after.name}`{actor_line}",
             color=discord.Color.orange(),
             timestamp=datetime.datetime.now(datetime.timezone.utc)
         )
@@ -397,9 +552,16 @@ async def on_guild_channel_update(before: discord.abc.GuildChannel, after: disco
 
 @bot.event
 async def on_guild_role_create(role: discord.Role):
+    actor, _ = await bot.get_audit_actor(
+        role.guild,
+        discord.AuditLogAction.role_create,
+        target_id=role.id,
+        window_seconds=10.0
+    )
+    actor_line = f"\n**Кто создал:** {actor.mention} (`{actor.id}`)" if actor else ""
     embed = discord.Embed(
         title="🆕 Создана роль",
-        description=f"**Роль:** {role.mention} (`{role.name}` | ID: `{role.id}`)",
+        description=f"**Роль:** {role.mention} (`{role.name}` | ID: `{role.id}`){actor_line}",
         color=discord.Color.green(),
         timestamp=datetime.datetime.now(datetime.timezone.utc)
     )
@@ -407,9 +569,16 @@ async def on_guild_role_create(role: discord.Role):
 
 @bot.event
 async def on_guild_role_delete(role: discord.Role):
+    actor, _ = await bot.get_audit_actor(
+        role.guild,
+        discord.AuditLogAction.role_delete,
+        target_id=role.id,
+        window_seconds=10.0
+    )
+    actor_line = f"\n**Кто удалил:** {actor.mention} (`{actor.id}`)" if actor else ""
     embed = discord.Embed(
         title="🗑️ Удалена роль",
-        description=f"**Роль:** `{role.name}` (ID: `{role.id}`)",
+        description=f"**Роль:** `{role.name}` (ID: `{role.id}`){actor_line}",
         color=discord.Color.red(),
         timestamp=datetime.datetime.now(datetime.timezone.utc)
     )
@@ -417,9 +586,20 @@ async def on_guild_role_delete(role: discord.Role):
 
 @bot.event
 async def on_webhooks_update(channel: discord.abc.GuildChannel):
+    actor = None
+    for act in (
+        discord.AuditLogAction.webhook_create,
+        discord.AuditLogAction.webhook_delete,
+        discord.AuditLogAction.webhook_update,
+    ):
+        found, _ = await bot.get_audit_actor(channel.guild, act, target_id=None, window_seconds=10.0)
+        if found:
+            actor = found
+            break
+    actor_line = f"\n**Кто изменил:** {actor.mention} (`{actor.id}`)" if actor else ""
     embed = discord.Embed(
         title="🔗 Обновление вебхуков",
-        description=f"Изменены вебхуки в канале {channel.mention} (`{channel.name}`)",
+        description=f"Изменены вебхуки в канале {channel.mention} (`{channel.name}`){actor_line}",
         color=discord.Color.blurple(),
         timestamp=datetime.datetime.now(datetime.timezone.utc)
     )
@@ -445,9 +625,16 @@ async def on_invite_create(invite: discord.Invite):
 async def on_invite_delete(invite: discord.Invite):
     if not invite.guild:
         return
+    actor, _ = await bot.get_audit_actor(
+        invite.guild,
+        discord.AuditLogAction.invite_delete,
+        target_id=None,
+        window_seconds=10.0
+    )
+    actor_line = f"\n**Кто удалил:** {actor.mention} (`{actor.id}`)" if actor else ""
     embed = discord.Embed(
         title="🚫 Удалено приглашение",
-        description=f"**Код:** `{invite.code}`",
+        description=f"**Код:** `{invite.code}`{actor_line}",
         color=discord.Color.red(),
         timestamp=datetime.datetime.now(datetime.timezone.utc)
     )
@@ -460,11 +647,24 @@ async def on_guild_emojis_update(guild: discord.Guild, before: list[discord.Emoj
     if not added and not removed:
         return
 
+    actor = None
+    for act in (
+        discord.AuditLogAction.emoji_create,
+        discord.AuditLogAction.emoji_delete,
+        discord.AuditLogAction.emoji_update,
+    ):
+        found, _ = await bot.get_audit_actor(guild, act, target_id=None, window_seconds=10.0)
+        if found:
+            actor = found
+            break
+
     parts = []
     if added:
         parts.append(f"**Добавлены:** {' '.join(added)}")
     if removed:
         parts.append(f"**Удалены:** {', '.join(f'`{n}`' for n in removed)}")
+    if actor:
+        parts.append(f"**Кто изменил:** {actor.mention} (`{actor.id}`)")
 
     embed = discord.Embed(
         title="😀 Обновление эмодзи сервера",
