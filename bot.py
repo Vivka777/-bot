@@ -13,6 +13,15 @@ SITE_API_URL = os.getenv("SITE_API_URL", "").rstrip("/")
 BOT_API_SECRET = os.getenv("BOT_API_SECRET", "")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 
+SUB_EXPIRED_MSG = "Срок подписки на сервисы [HAN] Бота истекли. Обратитесь к владельцу сервера."
+
+SHOWCASE_LABELS = {
+    "appeals": "Жалобы и апелляции",
+    "apply": "Заявки в состав",
+    "support": "Техподдержка",
+    "call_admin": "Вызов администратора",
+}
+
 def is_guild_admin(interaction: discord.Interaction) -> bool:
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return False
@@ -29,7 +38,6 @@ def parse_hex_color(hex_str: str) -> discord.Color:
         return discord.Color.red()
 
 def update_embed_status(embed: discord.Embed, status_text: str, new_color: discord.Color) -> discord.Embed:
-    """Обновляет или добавляет поле Статус в эмбеде обращения."""
     new_embed = embed.copy()
     new_embed.color = new_color
     status_idx = None
@@ -43,16 +51,46 @@ def update_embed_status(embed: discord.Embed, status_text: str, new_color: disco
         new_embed.add_field(name="Статус", value=status_text, inline=False)
     return new_embed
 
+def detect_showcase_type_from_embed(embed: discord.Embed) -> str:
+    title = (embed.title or "").lower()
+    if "жалоб" in title or "апелляц" in title:
+        return "appeals"
+    if "заявк" in title:
+        return "apply"
+    if "техподдержк" in title:
+        return "support"
+    if "вызов" in title:
+        return "call_admin"
+    return "appeals"
+
+async def check_guild_subscription(bot_inst: "LogBot", guild: discord.Guild | None) -> bool:
+    """Проверяет, есть ли у владельца сервера (или у овнера бота) активная подписка."""
+    if not guild:
+        return False
+    if OWNER_ID != 0 and guild.owner_id == OWNER_ID:
+        return True
+    return await bot_inst.has_showcase_access(guild.owner_id)
+
+async def can_handle_showcase(bot_inst: "LogBot", interaction: discord.Interaction, showcase_type: str) -> bool:
+    """Проверяет права на нажатие кнопок: админ ИЛИ роль из handler_role_ids на сайте."""
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return False
+    perms = interaction.user.guild_permissions
+    if perms.administrator or perms.manage_guild:
+        return True
+    showcases = await bot_inst.get_guild_showcases(interaction.guild.id)
+    if showcases and showcase_type in showcases:
+        allowed_role_ids = {str(r) for r in (showcases[showcase_type].get("handler_role_ids") or [])}
+        if allowed_role_ids:
+            user_role_ids = {str(r.id) for r in interaction.user.roles}
+            if user_role_ids & allowed_role_ids:
+                return True
+    return False
+
 class RequestActionView(discord.ui.View):
     """Кнопки под заявками, жалобами, апелляциями и техподдержкой."""
     def __init__(self):
         super().__init__(timeout=None)
-
-    def _can_manage(self, interaction: discord.Interaction) -> bool:
-        if not interaction.guild or not isinstance(interaction.user, discord.Member):
-            return False
-        perms = interaction.user.guild_permissions
-        return perms.administrator or perms.manage_guild or perms.manage_messages
 
     @discord.ui.button(
         label="На рассмотрении",
@@ -61,10 +99,15 @@ class RequestActionView(discord.ui.View):
         custom_id="han_req:review",
     )
     async def btn_review(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not self._can_manage(interaction):
-            await interaction.response.send_message("⛔ У вас нет прав для обработки обращений.", ephemeral=True)
+        bot_inst: LogBot = interaction.client
+        if not await check_guild_subscription(bot_inst, interaction.guild):
+            await interaction.response.send_message(SUB_EXPIRED_MSG, ephemeral=True)
             return
         if not interaction.message or not interaction.message.embeds:
+            return
+        st = detect_showcase_type_from_embed(interaction.message.embeds[0])
+        if not await can_handle_showcase(bot_inst, interaction, st):
+            await interaction.response.send_message("⛔ У вас нет прав для обработки обращений.", ephemeral=True)
             return
         embed = update_embed_status(
             interaction.message.embeds[0],
@@ -80,10 +123,15 @@ class RequestActionView(discord.ui.View):
         custom_id="han_req:accept",
     )
     async def btn_accept(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not self._can_manage(interaction):
-            await interaction.response.send_message("⛔ У вас нет прав для обработки обращений.", ephemeral=True)
+        bot_inst: LogBot = interaction.client
+        if not await check_guild_subscription(bot_inst, interaction.guild):
+            await interaction.response.send_message(SUB_EXPIRED_MSG, ephemeral=True)
             return
         if not interaction.message or not interaction.message.embeds:
+            return
+        st = detect_showcase_type_from_embed(interaction.message.embeds[0])
+        if not await can_handle_showcase(bot_inst, interaction, st):
+            await interaction.response.send_message("⛔ У вас нет прав для обработки обращений.", ephemeral=True)
             return
         embed = update_embed_status(
             interaction.message.embeds[0],
@@ -101,10 +149,15 @@ class RequestActionView(discord.ui.View):
         custom_id="han_req:reject",
     )
     async def btn_reject(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not self._can_manage(interaction):
-            await interaction.response.send_message("⛔ У вас нет прав для обработки обращений.", ephemeral=True)
+        bot_inst: LogBot = interaction.client
+        if not await check_guild_subscription(bot_inst, interaction.guild):
+            await interaction.response.send_message(SUB_EXPIRED_MSG, ephemeral=True)
             return
         if not interaction.message or not interaction.message.embeds:
+            return
+        st = detect_showcase_type_from_embed(interaction.message.embeds[0])
+        if not await can_handle_showcase(bot_inst, interaction, st):
+            await interaction.response.send_message("⛔ У вас нет прав для обработки обращений.", ephemeral=True)
             return
         embed = update_embed_status(
             interaction.message.embeds[0],
@@ -120,12 +173,6 @@ class CallActionView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    def _can_manage(self, interaction: discord.Interaction) -> bool:
-        if not interaction.guild or not isinstance(interaction.user, discord.Member):
-            return False
-        perms = interaction.user.guild_permissions
-        return perms.administrator or perms.manage_guild or perms.manage_messages
-
     @discord.ui.button(
         label="Принять вызов",
         style=discord.ButtonStyle.success,
@@ -133,7 +180,11 @@ class CallActionView(discord.ui.View):
         custom_id="han_call:accept",
     )
     async def btn_accept_call(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not self._can_manage(interaction):
+        bot_inst: LogBot = interaction.client
+        if not await check_guild_subscription(bot_inst, interaction.guild):
+            await interaction.response.send_message(SUB_EXPIRED_MSG, ephemeral=True)
+            return
+        if not await can_handle_showcase(bot_inst, interaction, "call_admin"):
             await interaction.response.send_message("⛔ У вас нет прав принимать вызовы.", ephemeral=True)
             return
         if not interaction.message or not interaction.message.embeds:
@@ -183,6 +234,11 @@ class ShowcaseModal(discord.ui.Modal):
             self.dynamic_inputs.append((label, ti))
 
     async def on_submit(self, interaction: discord.Interaction):
+        bot_inst: LogBot = interaction.client
+        if not await check_guild_subscription(bot_inst, interaction.guild):
+            await interaction.response.send_message(SUB_EXPIRED_MSG, ephemeral=True)
+            return
+
         log_channel_id = self.showcase_cfg.get("log_channel_id")
         ping_role_id = self.showcase_cfg.get("ping_role_id")
 
@@ -250,8 +306,23 @@ class ShowcaseSelect(discord.ui.Select):
         self.showcase_label = showcase_label
 
     async def callback(self, interaction: discord.Interaction):
+        bot_inst: LogBot = interaction.client
+        if not await check_guild_subscription(bot_inst, interaction.guild):
+            await interaction.response.send_message(SUB_EXPIRED_MSG, ephemeral=True)
+            return
+
+        # Всегда подтягиваем свежий конфиг с сайта при открытии анкеты
+        live_showcases = await bot_inst.get_guild_showcases(interaction.guild_id)
+        cfg = (live_showcases or {}).get(self.showcase_type, self.showcase_cfg)
+        if not cfg.get("enabled", True):
+            await interaction.response.send_message(
+                f"🔕 Витрина **{self.showcase_label}** отключена в настройках на сайте.",
+                ephemeral=True
+            )
+            return
+
         chosen = self.values[0]
-        modal = ShowcaseModal(self.showcase_type, self.showcase_cfg, chosen, self.showcase_label)
+        modal = ShowcaseModal(self.showcase_type, cfg, chosen, self.showcase_label)
         await interaction.response.send_modal(modal)
 
 class ShowcaseView(discord.ui.View):
@@ -272,7 +343,6 @@ class LogBot(commands.Bot):
 
     async def setup_hook(self):
         self.http_session = aiohttp.ClientSession()
-        # Регистрируем persistent View, чтобы кнопки работали даже после перезагрузки бота
         self.add_view(RequestActionView())
         self.add_view(CallActionView())
         if SITE_API_URL and BOT_API_SECRET:
@@ -501,10 +571,7 @@ async def list_contacts(interaction: discord.Interaction):
 
 async def _send_showcase_command(interaction: discord.Interaction, showcase_type: str, label: str):
     if not await bot.has_showcase_access(interaction.user.id):
-        await interaction.response.send_message(
-            "⛔ Модуль витрин недоступен для вашего аккаунта. Для получения доступа обратитесь к владельцу бота.",
-            ephemeral=True
-        )
+        await interaction.response.send_message(SUB_EXPIRED_MSG, ephemeral=True)
         return
 
     showcases = await bot.get_guild_showcases(interaction.guild_id)
@@ -563,7 +630,7 @@ async def setup_support(interaction: discord.Interaction):
 async def setup_call(interaction: discord.Interaction):
     await _send_showcase_command(interaction, "call_admin", "Вызов администратора")
 
-# ---------- КОМАНДЫ ЛОГИРОВАНИЯ ----------
+# ---------- КОМАНДЫ ЛОГИРОВАНИЯ (ВСЕГДА БЕСПЛАТНО) ----------
 
 @bot.tree.command(name="set_log", description="Быстро привязать канал для категории логов")
 @app_commands.guild_only()
