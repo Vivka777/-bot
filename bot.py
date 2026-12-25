@@ -34,22 +34,34 @@ class ShowcaseModal(discord.ui.Modal):
         self.showcase_cfg = showcase_cfg
         self.category_name = category_name
         self.showcase_label = showcase_label
+        self.dynamic_inputs: list[tuple[str, discord.ui.TextInput]] = []
 
-        self.subject = discord.ui.TextInput(
-            label="Краткая тема / Ник / ID",
-            placeholder="Например: Игрок [Name] / Никнейм / SteamID",
-            max_length=120,
-            required=True,
-        )
-        self.details = discord.ui.TextInput(
-            label="Подробное описание",
-            style=discord.TextStyle.paragraph,
-            placeholder="Опишите ситуацию, доказательства, ссылки или ваши ответы на заявку...",
-            max_length=1500,
-            required=True,
-        )
-        self.add_item(self.subject)
-        self.add_item(self.details)
+        fields = showcase_cfg.get("fields") or []
+        if not fields:
+            fields = [
+                {"label": "Краткая тема", "placeholder": "Укажите суть обращения...", "style": "short", "required": True},
+                {"label": "Подробное описание", "placeholder": "Опишите детали...", "style": "paragraph", "required": True},
+            ]
+
+        # Discord Modal поддерживает максимум 5 полей
+        for f in fields[:5]:
+            label = str(f.get("label", "Вопрос")).strip()[:45]
+            if not label:
+                continue
+            placeholder = str(f.get("placeholder", "")).strip()[:100] or None
+            style = discord.TextStyle.paragraph if f.get("style") == "paragraph" else discord.TextStyle.short
+            required = bool(f.get("required", True))
+            max_len = 1000 if style == discord.TextStyle.paragraph else 200
+
+            ti = discord.ui.TextInput(
+                label=label,
+                placeholder=placeholder,
+                style=style,
+                required=required,
+                max_length=max_len,
+            )
+            self.add_item(ti)
+            self.dynamic_inputs.append((label, ti))
 
     async def on_submit(self, interaction: discord.Interaction):
         log_channel_id = self.showcase_cfg.get("log_channel_id")
@@ -77,8 +89,11 @@ class ShowcaseModal(discord.ui.Modal):
         )
         embed.add_field(name="Отправитель", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=False)
         embed.add_field(name="Категория", value=self.category_name, inline=True)
-        embed.add_field(name="Тема / ID", value=self.subject.value, inline=True)
-        embed.add_field(name="Описание", value=self.details.value, inline=False)
+
+        for label, ti in self.dynamic_inputs:
+            val = ti.value.strip() if ti.value else "— не указано —"
+            embed.add_field(name=label, value=val[:1024], inline=False)
+
         embed.set_footer(text=self.showcase_cfg.get("footer") or self.showcase_label)
 
         content = f"<@&{ping_role_id}>" if ping_role_id else None
@@ -409,12 +424,19 @@ async def setup_appeals(interaction: discord.Interaction):
 async def setup_apply(interaction: discord.Interaction):
     await _send_showcase_command(interaction, "apply", "Заявки в состав")
 
-@bot.tree.command(name="setup_support", description="Отправить витрину техподдержки / вызова сотрудника в текущий канал")
+@bot.tree.command(name="setup_support", description="Отправить витрину техподдержки в текущий канал")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.check(is_guild_admin)
 async def setup_support(interaction: discord.Interaction):
     await _send_showcase_command(interaction, "support", "Техподдержка")
+
+@bot.tree.command(name="setup_call", description="Отправить витрину вызова сотрудника / администратора в текущий канал")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.check(is_guild_admin)
+async def setup_call(interaction: discord.Interaction):
+    await _send_showcase_command(interaction, "call_admin", "Вызов администратора")
 
 # ---------- КОМАНДЫ ЛОГИРОВАНИЯ ----------
 
